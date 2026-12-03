@@ -1265,6 +1265,7 @@ func TestRFC_FinalizeOrder(t *testing.T) {
 	})
 	s.handle("/orders/1", func(w http.ResponseWriter, r *http.Request) {
 		t.Error("FinalizeOrder polled the order")
+		s.error(w, &wireError{Status: http.StatusBadRequest})
 	})
 	s.start()
 	defer s.close()
