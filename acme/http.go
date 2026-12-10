@@ -138,7 +138,7 @@ func (c *Client) get(ctx context.Context, url string, ok resOkay) (*http.Respons
 			return nil, err
 		case ok(res):
 			return res, nil
-		case isRetriable(res.StatusCode):
+		case c.isRetriableResponse(res.StatusCode, true):
 			retry.inc()
 			resErr := responseError(res)
 			res.Body.Close()
@@ -187,7 +187,7 @@ func (c *Client) post(ctx context.Context, key crypto.Signer, url string, body i
 		case isBadNonce(resErr):
 			// Consider any previously stored nonce values to be invalid.
 			c.clearNonces()
-		case !isRetriable(res.StatusCode):
+		case !c.isRetriableResponse(res.StatusCode, isNoPayload(body)):
 			return nil, resErr
 		}
 		retry.inc()
@@ -320,6 +320,18 @@ func isBadNonce(err error) bool {
 // Callers should parse the response and check with isBadNonce.
 func isRetriable(code int) bool {
 	return code <= 399 || code >= 500 || code == http.StatusTooManyRequests
+}
+
+// isRetriableResponse reports whether a response status code can be retried,
+// additionally allowing read-only requests (GET and POST-as-GET) to retry
+// 404 Not Found when the caller provides a custom RetryBackoff function.
+func (c *Client) isRetriableResponse(code int, readOnly bool) bool {
+	return isRetriable(code) || (readOnly && code == http.StatusNotFound && c.RetryBackoff != nil)
+}
+
+func isNoPayload(body interface{}) bool {
+	s, ok := body.(string)
+	return ok && s == noPayload
 }
 
 // responseError creates an error of Error type from resp.
