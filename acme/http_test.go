@@ -6,6 +6,8 @@ package acme
 
 import (
 	"context"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -252,4 +254,426 @@ func TestAccountKidLoop(t *testing.T) {
 	if err.Error() != expected {
 		t.Fatalf("Unexpected error returned: wanted %q, got %q", expected, err.Error())
 	}
+}
+
+func TestRetry404Reads(t *testing.T) {
+	t.Run("GET retries 404 when RetryBackoff returns positive duration", func(t *testing.T) {
+		var getCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				t.Errorf("unexpected method %s", r.Method)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			getCalls++
+			if getCalls < 3 {
+				w.WriteHeader(http.StatusNotFound)
+				w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"not found yet"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"newNonce":"https://example.com/nonce","newOrder":"https://example.com/order"}`))
+		}))
+		defer ts.Close()
+
+		var backoffCalls int
+		client := &Client{
+			DirectoryURL: ts.URL,
+			RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+				backoffCalls++
+				if n != backoffCalls {
+					t.Errorf("n = %d; want %d", n, backoffCalls)
+				}
+				if r.Method != http.MethodGet {
+					t.Errorf("backoff request method = %s; want GET", r.Method)
+				}
+				if resp.StatusCode != http.StatusNotFound {
+					t.Errorf("resp.StatusCode = %d; want 404", resp.StatusCode)
+				}
+				return time.Millisecond
+			},
+		}
+		dir, err := client.Discover(context.Background())
+		if err != nil {
+			t.Fatalf("Discover failed: %v", err)
+		}
+		if dir.NonceURL != "https://example.com/nonce" {
+			t.Errorf("dir.NonceURL = %q; want https://example.com/nonce", dir.NonceURL)
+		}
+		if getCalls != 3 {
+			t.Errorf("getCalls = %d; want 3", getCalls)
+		}
+		if backoffCalls != 2 {
+			t.Errorf("backoffCalls = %d; want 2", backoffCalls)
+		}
+	})
+
+	t.Run("postAsGet retries 404 when RetryBackoff returns positive duration", func(t *testing.T) {
+		var postCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", fmt.Sprintf("nonce-%d", postCalls+1))
+			if r.Method == http.MethodHead {
+				return
+			}
+			if r.Method != http.MethodPost {
+				t.Errorf("unexpected method %s", r.Method)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			postCalls++
+			if postCalls < 3 {
+				w.WriteHeader(http.StatusNotFound)
+				w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"order not replicated yet"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"status":"pending","finalize":"https://example.com/finalize"}`))
+		}))
+		defer ts.Close()
+
+		var backoffCalls int
+		client := &Client{
+			Key:          testKey,
+			DirectoryURL: ts.URL,
+			KID:          KeyID(ts.URL + "/acct/1"),
+			dir:          &Directory{NonceURL: ts.URL + "/nonce", OrderURL: ts.URL + "/new-order"},
+			RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+				backoffCalls++
+				if r.Method != http.MethodPost {
+					t.Errorf("backoff request method = %s; want POST", r.Method)
+				}
+				if resp.StatusCode != http.StatusNotFound {
+					t.Errorf("resp.StatusCode = %d; want 404", resp.StatusCode)
+				}
+				return time.Millisecond
+			},
+		}
+		order, err := client.GetOrder(context.Background(), ts.URL+"/order/123")
+		if err != nil {
+			t.Fatalf("GetOrder failed: %v", err)
+		}
+		if order.Status != StatusPending {
+			t.Errorf("order.Status = %q; want %q", order.Status, StatusPending)
+		}
+		if postCalls != 3 {
+			t.Errorf("postCalls = %d; want 3", postCalls)
+		}
+		if backoffCalls != 2 {
+			t.Errorf("backoffCalls = %d; want 2", backoffCalls)
+		}
+	})
+
+	t.Run("mutating POST does not retry 404", func(t *testing.T) {
+		var postCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "nonce-1")
+			if r.Method == http.MethodHead {
+				return
+			}
+			postCalls++
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"order missing"}`))
+		}))
+		defer ts.Close()
+
+		var backoffCalls int
+		client := &Client{
+			Key:          testKey,
+			DirectoryURL: ts.URL,
+			KID:          KeyID(ts.URL + "/acct/1"),
+			dir:          &Directory{NonceURL: ts.URL + "/nonce", OrderURL: ts.URL + "/new-order"},
+			RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+				backoffCalls++
+				if n >= 5 {
+					return -1
+				}
+				return time.Millisecond
+			},
+		}
+		_, err := client.AuthorizeOrder(context.Background(), []AuthzID{{Type: "dns", Value: "example.com"}})
+		if err == nil {
+			t.Fatal("AuthorizeOrder returned nil error; want 404 *Error")
+		}
+		acmeErr, ok := err.(*Error)
+		if !ok || acmeErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("err = %v (%T); want *Error with status 404", err, err)
+		}
+		if postCalls != 1 {
+			t.Errorf("postCalls = %d; want 1", postCalls)
+		}
+		if backoffCalls != 0 {
+			t.Errorf("backoffCalls = %d; want 0", backoffCalls)
+		}
+	})
+
+	t.Run("persistent 404 stops at RetryBackoff bound and preserves final error", func(t *testing.T) {
+		for _, mode := range []string{"GET", "POST-as-GET"} {
+			t.Run(mode, func(t *testing.T) {
+				var reqCalls int
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Replay-Nonce", fmt.Sprintf("nonce-%d", reqCalls+1))
+					if r.Method == http.MethodHead {
+						return
+					}
+					reqCalls++
+					w.Header().Set("X-Trace-Attempt", fmt.Sprintf("attempt-%d", reqCalls))
+					w.WriteHeader(http.StatusNotFound)
+					fmt.Fprintf(w, `{"type":"urn:ietf:params:acme:error:malformed","detail":"expired #%d"}`, reqCalls)
+				}))
+				defer ts.Close()
+
+				var backoffCalls int
+				client := &Client{
+					Key:          testKey,
+					DirectoryURL: ts.URL,
+					KID:          KeyID(ts.URL + "/acct/1"),
+					dir:          &Directory{NonceURL: ts.URL + "/nonce"},
+					RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+						backoffCalls++
+						if n >= 3 {
+							return -1
+						}
+						return time.Millisecond
+					},
+				}
+
+				var err error
+				if mode == "GET" {
+					_, err = client.get(context.Background(), ts.URL+"/resource", wantStatus(http.StatusOK))
+				} else {
+					_, err = client.GetOrder(context.Background(), ts.URL+"/order/expired")
+				}
+				if err == nil {
+					t.Fatal("expected *Error, got nil")
+				}
+				acmeErr, ok := err.(*Error)
+				if !ok {
+					t.Fatalf("err = %v (%T); want *Error", err, err)
+				}
+				if acmeErr.StatusCode != http.StatusNotFound {
+					t.Errorf("StatusCode = %d; want 404", acmeErr.StatusCode)
+				}
+				if acmeErr.ProblemType != "urn:ietf:params:acme:error:malformed" {
+					t.Errorf("ProblemType = %q; want malformed", acmeErr.ProblemType)
+				}
+				if acmeErr.Detail != "expired #3" {
+					t.Errorf("Detail = %q; want 'expired #3'", acmeErr.Detail)
+				}
+				if got := acmeErr.Header.Get("X-Trace-Attempt"); got != "attempt-3" {
+					t.Errorf("Header X-Trace-Attempt = %q; want 'attempt-3'", got)
+				}
+				if reqCalls != 3 || backoffCalls != 3 {
+					t.Errorf("reqCalls=%d backoffCalls=%d; want both 3", reqCalls, backoffCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("RetryBackoff returning -1 performs single attempt with no retry", func(t *testing.T) {
+		var reqCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "nonce-1")
+			if r.Method == http.MethodHead {
+				return
+			}
+			reqCalls++
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"missing"}`))
+		}))
+		defer ts.Close()
+
+		var backoffCalls int
+		client := &Client{
+			Key:          testKey,
+			DirectoryURL: ts.URL,
+			KID:          KeyID(ts.URL + "/acct/1"),
+			dir:          &Directory{NonceURL: ts.URL + "/nonce"},
+			RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+				backoffCalls++
+				return -1
+			},
+		}
+		_, err := client.GetAuthorization(context.Background(), ts.URL+"/authz/1")
+		acmeErr, ok := err.(*Error)
+		if !ok || acmeErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("err = %v (%T); want *Error 404", err, err)
+		}
+		if reqCalls != 1 {
+			t.Errorf("reqCalls = %d; want 1", reqCalls)
+		}
+		if backoffCalls != 1 {
+			t.Errorf("backoffCalls = %d; want 1", backoffCalls)
+		}
+	})
+
+	t.Run("nil RetryBackoff does not retry 404 on GET or postAsGet", func(t *testing.T) {
+		for _, mode := range []string{"GET", "POST-as-GET"} {
+			t.Run(mode, func(t *testing.T) {
+				var reqCalls int
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Replay-Nonce", "nonce-1")
+					if r.Method == http.MethodHead {
+						return
+					}
+					reqCalls++
+					w.WriteHeader(http.StatusNotFound)
+					w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"not found"}`))
+				}))
+				defer ts.Close()
+
+				client := &Client{
+					Key:          testKey,
+					DirectoryURL: ts.URL,
+					KID:          KeyID(ts.URL + "/acct/1"),
+					dir:          &Directory{NonceURL: ts.URL + "/nonce"},
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				var err error
+				if mode == "GET" {
+					_, err = client.get(ctx, ts.URL+"/dir", wantStatus(http.StatusOK))
+				} else {
+					_, err = client.GetOrder(ctx, ts.URL+"/order/missing")
+				}
+				acmeErr, ok := err.(*Error)
+				if !ok || acmeErr.StatusCode != http.StatusNotFound {
+					t.Fatalf("err = %v (%T); want *Error 404", err, err)
+				}
+				if reqCalls != 1 {
+					t.Errorf("reqCalls = %d; want 1", reqCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("context canceled during 404 retry backoff returns last 404 error", func(t *testing.T) {
+		for _, mode := range []string{"GET", "POST-as-GET"} {
+			t.Run(mode, func(t *testing.T) {
+				var reqCalls int
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Replay-Nonce", "nonce-1")
+					if r.Method == http.MethodHead {
+						return
+					}
+					reqCalls++
+					w.WriteHeader(http.StatusNotFound)
+					w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"replica lag"}`))
+				}))
+				defer ts.Close()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var backoffCalls int
+				client := &Client{
+					Key:          testKey,
+					DirectoryURL: ts.URL,
+					KID:          KeyID(ts.URL + "/acct/1"),
+					dir:          &Directory{NonceURL: ts.URL + "/nonce"},
+					RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+						backoffCalls++
+						cancel()
+						return time.Minute
+					},
+				}
+				var err error
+				if mode == "GET" {
+					_, err = client.get(ctx, ts.URL+"/dir", wantStatus(http.StatusOK))
+				} else {
+					_, err = client.GetOrder(ctx, ts.URL+"/order/1")
+				}
+				acmeErr, ok := err.(*Error)
+				if !ok || acmeErr.StatusCode != http.StatusNotFound {
+					t.Fatalf("err = %v (%T); want *Error 404", err, err)
+				}
+				if reqCalls != 1 || backoffCalls != 1 {
+					t.Errorf("reqCalls=%d backoffCalls=%d; want both 1", reqCalls, backoffCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("FetchCert retries 404 via postAsGet", func(t *testing.T) {
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("dummy-der")})
+		var postCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", fmt.Sprintf("nonce-%d", postCalls+1))
+			if r.Method == http.MethodHead {
+				return
+			}
+			postCalls++
+			if postCalls == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"cert not ready on replica"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write(certPEM)
+		}))
+		defer ts.Close()
+
+		var backoffCalls int
+		client := &Client{
+			Key:          testKey,
+			DirectoryURL: ts.URL,
+			KID:          KeyID(ts.URL + "/acct/1"),
+			dir:          &Directory{NonceURL: ts.URL + "/nonce"},
+			RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+				backoffCalls++
+				if n >= 5 {
+					return -1
+				}
+				return time.Millisecond
+			},
+		}
+		chain, err := client.FetchCert(context.Background(), ts.URL+"/cert/1", false)
+		if err != nil {
+			t.Fatalf("FetchCert failed: %v", err)
+		}
+		if len(chain) != 1 || string(chain[0]) != "dummy-der" {
+			t.Fatalf("unexpected cert chain: %q", chain)
+		}
+		if postCalls != 2 || backoffCalls != 1 {
+			t.Errorf("postCalls=%d backoffCalls=%d; want 2 and 1", postCalls, backoffCalls)
+		}
+	})
+
+	t.Run("mutating POST with slice payload does not panic or retry 404", func(t *testing.T) {
+		var postCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "nonce-1")
+			if r.Method == http.MethodHead {
+				return
+			}
+			postCalls++
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"type":"urn:ietf:params:acme:error:malformed","detail":"challenge gone"}`))
+		}))
+		defer ts.Close()
+
+		var backoffCalls int
+		client := &Client{
+			Key:          testKey,
+			DirectoryURL: ts.URL,
+			KID:          KeyID(ts.URL + "/acct/1"),
+			dir:          &Directory{NonceURL: ts.URL + "/nonce"},
+			RetryBackoff: func(n int, r *http.Request, resp *http.Response) time.Duration {
+				backoffCalls++
+				if n >= 5 {
+					return -1
+				}
+				return time.Millisecond
+			},
+		}
+		_, err := client.Accept(context.Background(), &Challenge{
+			URI:     ts.URL + "/chall/1",
+			Payload: json.RawMessage("{}"),
+		})
+		acmeErr, ok := err.(*Error)
+		if !ok || acmeErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("err = %v (%T); want *Error 404", err, err)
+		}
+		if postCalls != 1 || backoffCalls != 0 {
+			t.Errorf("postCalls=%d backoffCalls=%d; want 1 and 0", postCalls, backoffCalls)
+		}
+	})
 }
