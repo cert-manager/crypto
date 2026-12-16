@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+// This file exists only in the cert-manager fork of golang.org/x/crypto.
+// See finalize.go for when to delete it.
+
 package acme
 
 import (

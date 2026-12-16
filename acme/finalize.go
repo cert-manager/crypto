@@ -2,6 +2,13 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+// This file exists only in the cert-manager fork of golang.org/x/crypto.
+//
+// FinalizeOrder is proposed upstream in https://go.dev/issue/83285.
+// When upstream has a method that sends the finalize request without
+// waiting for the certificate, delete this file and finalize_test.go,
+// and change cert-manager to call the upstream method.
+
 package acme
 
 import (
