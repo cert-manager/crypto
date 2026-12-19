@@ -18,3 +18,10 @@ subject line, so it is easy to find.
 Note that contributions to the cryptography package receive additional scrutiny
 due to their sensitive nature. Patches may take longer than normal to receive
 feedback.
+
+## cert-manager ACME fork
+
+An ACME client configured with an explicit `RetryBackoff` can retry unexpected
+HTTP 405 responses without an ACME problem type. The callback controls the
+number and timing of attempts, including nonce retrieval. Default clients and
+structured ACME problem responses retain their existing handling.
